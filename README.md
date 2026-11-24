@@ -104,6 +104,12 @@ fermeture `4403`).
   première occurrence : « le GIGN (Groupe d'Intervention de la Gendarmerie
   Nationale) », et la traduction la définition traduite. La voix lit le
   texte sans définitions.
+- Deux champs du `start` que cet exemple n'utilise pas : `target_languages`
+  (jusqu'à 4 langues cibles dans une même session, modifiables en cours de
+  session par `update_targets` : une session par micro suffit alors) et
+  `participants` (noms des personnes présentes, pour qu'ils soient bien
+  écrits et jamais traduits ; gardés le temps de la session seulement).
+  Voir `docs/API.md` de CandyvoiceAPI, section `WSS /ws/speech-translation`.
 
 La session répond `ready` (avec `max_seconds`, la durée maximale autorisée
 par votre offre). Vous pouvez alors envoyer l'audio.
