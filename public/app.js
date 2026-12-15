@@ -6,18 +6,28 @@
 //   - chaque orateur a un X-Speaker-Id opaque et stable, enrôlé une fois
 //     avec son consentement ;
 //   - les phrases traduites (live_audio + WAV) sont diffusées dans l'ordre,
-//     au fil de l'eau ; les messages "live" servent de sous-titres.
+//     au fil de l'eau ; les messages "live" servent de sous-titres ;
+//   - un participant enrôlé passe le verrou biométrique en entrant (unlock_token
+//     dans le start), un invité non enrôlé entre directement (voix de synthèse) ;
+//   - micro coupé : message mute, sessions gardées ; lectures signalées par playback.
 // La clé API reste côté serveur (server.js) : le navigateur parle à /ws/translate
 // et /voice/:speakerId, que le serveur relaie vers CandyVoice.
 
-// --- Langues (guide Kizwork, § 2) -------------------------------------------
-const SOURCE_LANGUAGES = 'af ar az bg ca cs cy da de en es et eu fi fr gl hi ht hu hy id is it lt lv mk ml mr mt nl pl pt ru sk sq sv tl tr uk ur vi zh'.split(' ');
-const TARGET_LANGUAGES = [...SOURCE_LANGUAGES, 'el', 'ga', 'he', 'ro', 'sw'].sort();
-const VOICED_TARGETS = new Set('ar bg ca cs cy da de el en es et eu fi fr he hi hu hy id is it lv ml mr nl pl pt ro ru sk sq sv sw tr uk ur vi'.split(' '));
+// --- Langues ------------------------------------------------------------------
+// Remplacées au démarrage par GET /api/speech-translation/voices (source_languages,
+// target_languages, voice_languages) ; ces listes ne servent que si l'API ne répond pas.
+let SOURCE_LANGUAGES = 'af ar az bg ca cs cy da de en es et eu fi fr gl hi ht hu hy id is it lt lv mk ml mr mt nl pl pt ru sk sq sv tl tr uk ur vi zh'.split(' ');
+let TARGET_LANGUAGES = [...SOURCE_LANGUAGES, 'el', 'he', 'ro', 'sw'].sort();
+let VOICED_TARGETS = new Set('ar bg ca cs cy da de el en es et eu fi fr he hi hu hy id is it lv ml mr nl pl pt ro ru sk sq sv sw tr uk ur vi zh'.split(' '));
 const SPEAKER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ENROLL_MIN_SECONDS = 30;
 const ENROLL_MAX_SECONDS = 600;
 const ENROLL_SAMPLE_RATE = 16000;
+// Verrou biométrique : lecture de 3 à 60 s.
+const LOCK_MIN_SECONDS = 3;
+const LOCK_MAX_SECONDS = 60;
+// Marge avant expiration : un jeton qui expire dans la minute n'est plus proposé.
+const TOKEN_MARGIN_MS = 60 * 1000;
 const STORAGE_KEY = 'cv-integration-room-v1';
 const LOG_MAX_LINES = 600;
 
@@ -114,6 +124,8 @@ function defaultRoom() {
     // deux vocabulaires ont le même sigle.
     vocabularies: [],
     vocabularyDefinitions: false,
+    personalMicrophone: false,
+    playbackMarkers: true,
   };
 }
 
@@ -149,6 +161,26 @@ const listener = () => participantById(room.listeningAs);
 let apiConfig = null; // GET /api/speech-translation/config
 let vocabularies = []; // GET /api/speech-translation/vocabularies
 const enrollment = new Map(); // speakerId -> { status } | { error }
+
+// Jetons du verrou biométrique, en mémoire seulement : speakerId -> { token, expiresAt }.
+// Un jeton sert à démarrer des sessions de ce locuteur jusqu'à expiresAt
+// (reconnexions comprises) ; une session démarrée à temps va jusqu'à son terme.
+const unlockTokens = new Map();
+
+function validToken(speakerId) {
+  const entry = unlockTokens.get(speakerId);
+  if (entry && entry.expiresAt - TOKEN_MARGIN_MS > Date.now()) return entry.token;
+  unlockTokens.delete(speakerId);
+  return null;
+}
+
+// Le verrou ne concerne que les participants enrôlés, en mode own_voice. Un
+// invité non enrôlé ouvre sa session sans jeton, en voix de synthèse.
+function needsLock(p) {
+  return apiConfig?.imitation_mode === 'own_voice' && Boolean(enrollment.get(p.speakerId)?.status?.complete);
+}
+
+const clockTime = (ms) => new Date(ms).toLocaleTimeString('fr', { hour: '2-digit', minute: '2-digit' });
 
 // --- Journal -------------------------------------------------------------------
 const logLines = [];
@@ -323,10 +355,19 @@ function enqueuePlayback(wav, tileId) {
     const startAt = Math.max(playback.ctx.currentTime + 0.02, playback.playHead);
     playback.playHead = startAt + audio.duration;
     const delayMs = (startAt - playback.ctx.currentTime) * 1000;
-    setTimeout(() => setPlaying(tileId, +1), delayMs);
+    // Phrase arrêtée avant d'avoir commencé (changement d'auditeur) : ni début ni fin.
+    let started = false;
+    setTimeout(() => {
+      if (!playback.sources.has(source)) return;
+      started = true;
+      setPlaying(tileId, +1);
+      markPlayback(+1);
+    }, delayMs);
     source.onended = () => {
       playback.sources.delete(source);
+      if (!started) return;
       setPlaying(tileId, -1);
+      markPlayback(-1);
     };
     playback.sources.add(source);
     source.start(startAt);
@@ -343,6 +384,29 @@ function stopPlayback() {
   }
   playback.sources.clear();
   playback.playHead = 0;
+}
+
+// Marqueurs playback : l'app joue un son que le micro peut réentendre. Un
+// "start" quand la première lecture commence réellement, un "end" quand la
+// dernière se termine (les phrases s'enchaînent : un seul couple pour une suite).
+// L'API remplace l'audio du micro par du silence entre les deux (+ 0,3 s d'écho).
+// Envoyés sur le même WebSocket que l'audio, dans l'ordre.
+function markPlayback(delta) {
+  const before = playback.playing;
+  playback.playing = Math.max(0, before + delta);
+  if (!room.playbackMarkers) return;
+  if (before === 0 && playback.playing > 0) sendControl({ type: 'playback', state: 'start' });
+  else if (before > 0 && playback.playing === 0) sendControl({ type: 'playback', state: 'end' });
+}
+
+// Message de contrôle à toutes les sessions prêtes du micro en cours.
+function sendControl(msg) {
+  for (const s of live.sessions) {
+    if (s.state === 'prête' && s.ws.readyState === WebSocket.OPEN) {
+      log(sessionLabel(s), '→', msg);
+      s.ws.send(JSON.stringify(msg));
+    }
+  }
 }
 
 const playingTiles = new Map();
@@ -362,6 +426,7 @@ const live = {
   startedAt: 0,
   tick: null,
   lastTalk: 0,
+  muted: false, // micro coupé par l'utilisateur, sessions ouvertes (message mute)
 };
 const sentences = [];
 
@@ -399,6 +464,12 @@ function openSession(who, target, sampleRate) {
     result: null,
     error: null,
     speakerMismatch: false,
+    // Champs de ready : biometric_lock ("unlocked" | "missing" | "invalid",
+    // absent pour un locuteur non enrôlé) et voice_gate (avec personal_microphone).
+    biometricLock: undefined,
+    voiceGate: undefined,
+    lockStopped: null, // imitation_stopped faute de verrou passé : "missing" | "invalid"
+    personalMicrophone: room.personalMicrophone,
     // speaker_verification reçu de l'API (VOICE_VERIFY_SHOW_SCORES ou admin) :
     // dernier contrôle, nombre de contrôles notés et d'écarts (score sous le seuil).
     verify: { last: null, checks: 0, below: 0 },
@@ -423,7 +494,12 @@ function openSession(who, target, sampleRate) {
     if (target) start.target_language = target;
     if (session.vocabularies.length) start.vocabulary = session.vocabularies;
     if (session.vocabularyDefinitions) start.vocabulary_definitions = true;
-    log(scope, '→', start);
+    // Jeton du verrou biométrique, pour un participant enrôlé qui l'a passé.
+    const token = validToken(who.speakerId);
+    if (token) start.unlock_token = token;
+    // Une seule personne parle dans ce micro : porte vocale (jamais en salle partagée).
+    if (session.personalMicrophone) start.personal_microphone = true;
+    log(scope, '→', token ? { ...start, unlock_token: '…' } : start);
     ws.send(JSON.stringify(start));
   };
 
@@ -452,6 +528,15 @@ function openSession(who, target, sampleRate) {
         session.state = 'prête';
         session.maxSeconds = msg.max_seconds;
         session.readyMs = Math.round(performance.now() - session.openedAt);
+        session.biometricLock = msg.biometric_lock;
+        session.voiceGate = msg.voice_gate;
+        // Jeton refusé (expiré, autre locuteur) : il faudra repasser le verrou.
+        if (msg.biometric_lock === 'invalid') unlockTokens.delete(session.speakerId);
+        // Micro coupé avant que cette session soit prête : elle doit le savoir aussi.
+        if (live.muted) {
+          log(scope, '→', { type: 'mute', state: 'start' });
+          ws.send(JSON.stringify({ type: 'mute', state: 'start' }));
+        }
         if (live.state === 'starting') setLiveState('live');
         break;
       case 'live':
@@ -465,8 +550,19 @@ function openSession(who, target, sampleRate) {
         if (msg.stage === 'finishing') session.state = 'finalisation';
         break;
       case 'imitation_stopped':
+        // Verrou obligatoire pas passé (VOICE_LOCK_MODE=enforce) : voix de
+        // synthèse pour toute la session, dès son début.
+        if (msg.biometric_lock) {
+          flagLockMissing(session, msg.biometric_lock);
+          break;
+        }
+        // Sans verrou en mode optional : vérification continue, voix différente.
         if (msg.speaker_verification) session.verify.last = msg.speaker_verification;
         flagSpeakerMismatch(session);
+        break;
+      case 'mute_error':
+      case 'playback_error':
+        toast(`${scope} : ${msg.type} · ${msg.error}`, 'warn');
         break;
       case 'limit_reached':
         toast(`${scope} : durée maximale de session atteinte (${msg.max_seconds} s).`);
@@ -512,7 +608,21 @@ function openSession(who, target, sampleRate) {
   return session;
 }
 
-// Voix différente de l'enrôlement (mode enforce) : l'API coupe l'imitation
+// Participant enrôlé sans verrou passé : toute la session en voix de synthèse.
+// Un seul toast pour toutes les langues cibles.
+function flagLockMissing(session, state) {
+  if (session.lockStopped) return;
+  const first = !live.sessions.some((s) => s.lockStopped);
+  session.lockStopped = state;
+  if (first) {
+    const why = state === 'invalid' ? 'jeton expiré ou d\'un autre locuteur' : 'pas de jeton';
+    toast(`${session.speakerName} n'a pas passé le verrou biométrique (${why}) : traductions en voix de synthèse pour toute la session.`, 'warn');
+  }
+  renderGrid();
+  renderBanner();
+}
+
+// Voix différente de l'enrôlement (sans verrou, VOICE_LOCK_MODE=optional) : l'API coupe l'imitation
 // jusqu'à la fin de la session. Un seul toast pour toutes les langues cibles.
 function flagSpeakerMismatch(session) {
   if (session.speakerMismatch) return;
@@ -567,6 +677,11 @@ function heardSession() {
 }
 
 function onMicChunk(samples) {
+  // Micro coupé : plus d'audio envoyé, les sessions restent ouvertes (message mute).
+  if (live.muted) {
+    document.querySelector(`.tile[data-id="${live.speakerId}"]`)?.classList.remove('is-talking');
+    return;
+  }
   const pcm = toPcm16(samples).buffer;
   for (const s of live.sessions) {
     if (s.state === 'prête' && s.ws.readyState === WebSocket.OPEN) {
@@ -584,7 +699,14 @@ function onMicChunk(samples) {
 async function startLive() {
   const who = speaker();
   ensurePlayback();
+  // Participant enrôlé : verrou biométrique à l'entrée, sauf jeton encore valable.
+  // Invité non enrôlé : session directe, sans écran de lecture.
+  if (needsLock(who) && !validToken(who.speakerId)) {
+    const outcome = await openLock(who);
+    if (outcome === 'cancel') return;
+  }
   setLiveState('starting');
+  live.muted = false;
   live.speakerId = who.id;
   live.sessions = [];
   try {
@@ -603,6 +725,7 @@ async function startLive() {
 
 async function stopLive() {
   if (live.state !== 'live' && live.state !== 'starting') return;
+  live.muted = false;
   setLiveState('finishing');
   const capture = live.capture;
   live.capture = null;
@@ -645,15 +768,31 @@ function setLiveState(state) {
   mic.classList.toggle('is-busy', state === 'finishing' || state === 'starting');
   mic.disabled = state === 'finishing';
   label.textContent = {
-    idle: 'Micro coupé',
+    idle: 'Hors session',
     starting: 'Ouverture…',
-    live: 'En direct',
+    live: live.muted ? 'En direct · micro coupé' : 'En direct',
     finishing: 'Finalisation…',
   }[state];
+  const mute = $('#mute');
+  mute.disabled = state !== 'live';
+  mute.setAttribute('aria-pressed', String(live.muted));
+  mute.textContent = live.muted ? '🎙 Rouvrir le micro' : '🔇 Couper le micro';
   $('#speaking-as').disabled = state !== 'idle';
+  $('#personal-microphone').disabled = state !== 'idle';
   for (const box of $('#vocabularies').querySelectorAll('input')) box.disabled = state !== 'idle';
   $('#vocabulary-definitions').disabled = state !== 'idle' || !room.vocabularies.length;
   renderParticipants();
+}
+
+// Micro coupé par l'utilisateur : les sessions restent ouvertes. "start" avant
+// d'arrêter l'audio (l'API valide tout de suite la phrase en cours), "end"
+// avant de le reprendre. Sans ce message, une session sans audio se ferme au
+// bout de 20 s. onMicChunk lit live.muted : l'ordre message / audio est garanti.
+function setMuted(muted) {
+  if (live.state !== 'live' || live.muted === muted) return;
+  live.muted = muted;
+  sendControl({ type: 'mute', state: muted ? 'start' : 'end' });
+  setLiveState(live.state);
 }
 
 function updateClock() {
@@ -688,7 +827,9 @@ function renderGrid() {
       isSpeaker ? el('span', { class: 'badge speak', text: '🎙 parle' }) : null,
       heard?.id === p.id ? el('span', { class: 'badge listen', text: '🎧 écoute' }) : null,
       status ? el('span', { class: `badge ${status.complete ? 'ok' : 'warn'}`, text: status.complete ? 'voix enrôlée' : 'non enrôlé' }) : null,
-      isSpeaker && live.sessions.some((s) => s.speakerMismatch) ? el('span', { class: 'badge danger', text: '⚠ voix non reconnue' }) : null),
+      isSpeaker && live.sessions.some((s) => s.speakerMismatch) ? el('span', { class: 'badge danger', text: '⚠ voix non reconnue' }) : null,
+      isSpeaker && live.sessions.some((s) => s.lockStopped) ? el('span', { class: 'badge danger', text: '⚠ verrou non passé' }) : null,
+      isSpeaker && live.muted ? el('span', { class: 'badge warn', text: '🔇 micro coupé' }) : null),
     el('div', { class: 'caption' }));
     grid.append(tile);
   }
@@ -716,7 +857,7 @@ function renderCaptions() {
     } else {
       const s = sessions.find((x) => x.target === p.listen);
       if (!s) continue;
-      label = `Traduction (${s.target})${VOICED_TARGETS.has(s.target) && s.target !== 'zh' ? '' : ' · texte seul'}`;
+      label = `Traduction (${s.target})${VOICED_TARGETS.has(s.target) ? '' : ' · texte seul'}`;
       committed = s.text.translation;
       pending = s.text.translation_pending;
     }
@@ -756,6 +897,14 @@ function enrollmentLabel(p) {
   return { text: 'non enrôlé : voix de synthèse standard', cls: 'warn' };
 }
 
+function lockLabel(p) {
+  if (!needsLock(p)) return null;
+  const token = validToken(p.speakerId);
+  return token
+    ? { text: `verrou passé · jeton jusqu'à ${clockTime(unlockTokens.get(p.speakerId).expiresAt)}`, cls: 'ok' }
+    : { text: 'verrou à passer', cls: 'warn' };
+}
+
 function renderParticipants() {
   const list = $('#participant-list');
   list.replaceChildren();
@@ -763,13 +912,16 @@ function renderParticipants() {
   for (const p of room.participants) {
     const label = enrollmentLabel(p);
     const complete = enrollment.get(p.speakerId)?.status?.complete;
+    const lockState = lockLabel(p);
     list.append(el('li', { class: 'pitem' },
       el('div', { class: 'pitem-head' },
         el('strong', { text: p.name }),
         el('span', { class: 'muted', text: `parle ${langName(p.spoken)} · écoute ${langName(p.listen)}` })),
-      el('div', { class: 'pitem-meta' }, el('code', { text: p.speakerId }), ' · ', el('span', { class: `badge ${label.cls}`, text: label.text })),
+      el('div', { class: 'pitem-meta' }, el('code', { text: p.speakerId }), ' · ', el('span', { class: `badge ${label.cls}`, text: label.text }),
+        lockState ? [' · ', el('span', { class: `badge ${lockState.cls}`, text: lockState.text })] : null),
       el('div', { class: 'pitem-actions' },
         el('button', { class: 'btn small', disabled: busy, onclick: () => openEnroll(p), text: complete ? 'Ré-enrôler' : 'Enrôler la voix' }),
+        lockState ? el('button', { class: 'btn small', disabled: busy, onclick: () => openLock(p), text: 'Passer le verrou' }) : null,
         el('button', { class: 'btn small danger', disabled: busy, onclick: () => deleteVoice(p), text: 'Supprimer ma voix' }),
         el('button', { class: 'btn small ghost', onclick: () => refreshEnrollment(p), text: '↻' }),
         el('button', { class: 'btn small ghost', disabled: busy, onclick: () => openParticipantDialog(p), text: 'Modifier' }),
@@ -786,7 +938,9 @@ const percent = (x) => `${Math.round(x * 100)} %`;
 function verifySummary(s) {
   const { last, checks, below } = s.verify;
   if (!last) {
-    return apiConfig?.imitation_mode === 'own_voice' && s.sentences
+    // Verrou passé : plus aucune vérification de la voix pendant la session.
+    if (s.biometricLock === 'unlocked' || s.lockStopped) return null;
+    return apiConfig?.imitation_mode === 'own_voice' && s.sentences && s.biometricLock !== undefined
       ? 'scores non communiqués par l\'API (VOICE_VERIFY_SHOW_SCORES=1 côté API)' : null;
   }
   const parts = [];
@@ -814,6 +968,14 @@ function renderSessions() {
       ['Orateur', `${s.speakerName} · ${s.speakerId}`],
       ['Vocabulaires', s.vocabularies.length ? `${s.vocabularies.join(' → ')}${s.vocabularyDefinitions ? ' · définitions' : ''}` : null],
       ['Prête en', s.readyMs !== null ? `${s.readyMs} ms` : null],
+      ['biometric_lock', s.readyMs === null || apiConfig?.imitation_mode !== 'own_voice' ? null : ({
+        unlocked: 'unlocked · voix imitée toute la session, sans vérification',
+        missing: 'missing · pas de jeton',
+        invalid: 'invalid · jeton expiré ou d\'un autre locuteur',
+      }[s.biometricLock] ?? (s.biometricLock || 'absent · locuteur non enrôlé, voix de synthèse'))],
+      ['Verrou', s.lockStopped ? '⚠ verrou non passé : voix de synthèse pour toute la session' : null],
+      ['voice_gate', s.voiceGate === undefined ? (s.personalMicrophone && s.readyMs !== null ? 'absent' : null)
+        : (s.voiceGate ? 'true · seule la voix enrôlée est transcrite' : 'false · pas de voix enrôlée ou verrou pas passé')],
       ['max_seconds', s.maxSeconds],
       ['Audio envoyé', `${s.sentAudioSeconds.toFixed(1)} s`],
       ['Phrases reçues', s.sentences],
@@ -831,13 +993,17 @@ function renderSessions() {
         ['imitation_applied', r.imitation_applied === undefined ? null : String(r.imitation_applied)],
         ['Similarité min.', typeof r.speaker_verification?.score === 'number'
           ? `${percent(r.speaker_verification.score)} sur ${r.speaker_verification.checks ?? '?'} contrôles` : null],
+        ['live_playback', r.live_playback ? JSON.stringify(r.live_playback) : null],
         ['Avertissements', [r.translation_error, r.tts_error, r.imitation_error].filter(Boolean).join(' · ') || null],
         ['Offre', r.plan ? `${r.plan} · ${r.max_session_seconds} s` : null],
       );
     }
-    return el('div', { class: `session${s.speakerMismatch ? ' is-mismatch' : ''}` },
+    return el('div', { class: `session${s.speakerMismatch || s.lockStopped ? ' is-mismatch' : ''}` },
       el('h3', {}, el('span', { text: sessionLabel(s) }),
-        el('span', {}, s.speakerMismatch ? el('span', { class: 'state warn', text: 'voix non reconnue' }) : null, ' ', el('span', { class: `state ${stateClass}`, text: s.state }))),
+        el('span', {},
+          s.speakerMismatch ? el('span', { class: 'state warn', text: 'voix non reconnue' }) : null,
+          s.lockStopped ? el('span', { class: 'state warn', text: 'verrou non passé' }) : null,
+          ' ', el('span', { class: `state ${stateClass}`, text: s.state }))),
       el('dl', {}, rows.filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => [el('dt', { text: k }), el('dd', { text: String(v) })])),
       r?.output_url ? el('p', {},
         el('a', { href: r.output_url, target: '_blank', rel: 'noopener', text: 'Piste traduite entière' }),
@@ -876,6 +1042,10 @@ function renderBanner() {
   if (mismatch) {
     notes.push(el('strong', { text: `⚠ Voix de ${mismatch.speakerName} différente de son enrôlement : l'imitation est arrêtée, les traductions sont lues avec la voix de synthèse jusqu'à la fin de la session.` }));
   }
+  const unlocked = live.sessions.find((s) => s.lockStopped);
+  if (unlocked) {
+    notes.push(el('strong', { text: `⚠ ${unlocked.speakerName} n'a pas passé le verrou biométrique : toute la session est lue avec la voix de synthèse. Fermez la session, passez le verrou, puis rouvrez-la.` }));
+  }
   if (!window.isSecureContext) {
     notes.push('Page non sécurisée : le navigateur refusera le micro. Ouvrez-la via http://localhost (tunnel SSH) ou en HTTPS.');
   }
@@ -885,7 +1055,13 @@ function renderBanner() {
   const who = speaker();
   const status = enrollment.get(who.speakerId)?.status;
   if (apiConfig?.imitation_mode === 'own_voice' && status && !status.complete) {
-    notes.push(`${who.name} n'est pas enrôlé : ses traductions seront lues avec la voix de synthèse standard.`);
+    notes.push(`${who.name} n'est pas enrôlé : ses traductions seront lues avec la voix de synthèse standard, sans verrou biométrique.`);
+  }
+  if (live.state === 'idle' && needsLock(who) && !validToken(who.speakerId)) {
+    notes.push(`${who.name} est enrôlé : le verrou biométrique lui sera demandé à l'ouverture du micro (lecture de 3 à 4 phrases).`);
+  }
+  if (room.personalMicrophone) {
+    notes.push('Micro personnel (personal_microphone) : seule la voix enrôlée de l\'orateur sera transcrite. À ne jamais utiliser pour un micro de salle partagé.');
   }
   for (const vocab of vocabularies.filter((v) => room.vocabularies.includes(v.name))) {
     if (vocab.language && vocab.language !== who.spoken) {
@@ -893,7 +1069,7 @@ function renderBanner() {
     }
   }
   const targets = neededTargets(who).filter(Boolean);
-  const silent = targets.filter((t) => !VOICED_TARGETS.has(t) || t === 'zh');
+  const silent = targets.filter((t) => !VOICED_TARGETS.has(t));
   if (silent.length) notes.push(`Traduction en texte seul (pas de voix) pour : ${silent.join(', ')}.`);
   if (targets.length > 1) notes.push(`${targets.length} sessions seront ouvertes (${targets.join(', ')}) : chacune occupe un worker de traduction.`);
   const banner = $('#banner');
@@ -929,6 +1105,7 @@ async function deleteVoice(p) {
     const response = await fetch(`voice/${encodeURIComponent(p.speakerId)}`, { method: 'DELETE' });
     if (!response.ok) throw new Error(await errorText(response));
     enrollment.set(p.speakerId, { status: await response.json() });
+    unlockTokens.delete(p.speakerId);
     toast(`Voix de ${p.name} supprimée.`, 'ok');
   } catch (err) {
     toast(`Suppression impossible : ${err.message}`, 'error');
@@ -1012,10 +1189,12 @@ async function openEnroll(p) {
   }
   $('#enroll-count').textContent = count;
   try {
+    // GET /api/speech-translation/corpus : les phrases mêmes que le verrou
+    // biométrique tirera ensuite.
     const response = await fetch(`corpus/${p.spoken}`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const lines = (await response.text()).split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, count);
-    $('#enroll-sentences').replaceChildren(...lines.map((line) => el('li', { text: line })));
+    if (!response.ok) throw new Error(await errorText(response));
+    const lines = (await response.json()).sentences.slice(0, count);
+    $('#enroll-sentences').replaceChildren(...lines.map((line) => el('li', { dir: 'auto', text: line })));
   } catch (err) {
     $('#enroll-sentences').replaceChildren();
     enrollMessage(`Corpus indisponible pour ${p.spoken} : ${err.message}`, 'error');
@@ -1120,10 +1299,244 @@ $('#enroll-dialog').addEventListener('close', () => {
   $('#enroll-preview').pause();
 });
 
+// --- Verrou biométrique à l'entrée de la salle ------------------------------------------------
+// 1. POST /lock/:speakerId quand le locuteur appuie sur « Enregistrer » : les
+//    phrases ne s'affichent qu'une fois le micro lancé, jamais avant ;
+// 2. POST /lock/:speakerId/:challengeId avec la lecture (WAV brut) ;
+// 3. réussi : unlock_token, ajouté au start des sessions de ce locuteur.
+// Raté : nouvelles phrases à chaque essai (3 par défi), puis nouveau défi.
+const LOCK_REASONS = {
+  text_mismatch: 'Lisez bien toutes les phrases affichées, en entier.',
+  voice_too_short: 'Lisez les phrases en entier, sans couper l\'enregistrement trop tôt.',
+  voice_mismatch: 'Votre voix n\'a pas été reconnue. Rapprochez-vous du micro et réessayez.',
+  synthetic_voice: 'La lecture doit être faite de vive voix.',
+};
+
+const lock = {
+  participant: null,
+  challenge: null, // { id, sentences, attemptsLeft, expiresAt }
+  capture: null,
+  downsampler: null,
+  startedAt: 0,
+  tick: null,
+  busy: false,
+  outcome: 'cancel', // 'unlocked' | 'skip' | 'cancel'
+  resolve: null,
+};
+
+function lockMessage(text, kind = '') {
+  const box = $('#lock-message');
+  box.hidden = !text;
+  box.className = `message ${kind}`;
+  box.textContent = text || '';
+}
+
+function hideLockSentences(text) {
+  $('#lock-sentences').replaceChildren(el('li', { class: 'muted', text }));
+}
+
+function lockAttempts() {
+  const c = lock.challenge;
+  $('#lock-attempts').textContent = c ? `${c.attemptsLeft} essai${c.attemptsLeft > 1 ? 's' : ''} sur ce défi` : '';
+}
+
+function setLockButton(text, disabled = false) {
+  $('#lock-record').textContent = text;
+  $('#lock-record').disabled = disabled;
+}
+
+// Rend 'unlocked', 'skip' (session sans jeton, voix de synthèse) ou 'cancel'.
+function openLock(p) {
+  return new Promise((resolve) => {
+    lock.participant = p;
+    lock.challenge = null;
+    lock.outcome = 'cancel';
+    lock.resolve = resolve;
+    $('#lock-name').textContent = p.name;
+    $('#lock-who').textContent = p.name;
+    $('#lock-language').textContent = langName(enrollment.get(p.speakerId)?.status?.language || p.spoken);
+    $('#lock-timer').textContent = '0:00';
+    hideLockSentences('Les phrases s\'afficheront au début de l\'enregistrement.');
+    lockAttempts();
+    lockMessage('');
+    setLockButton('● Enregistrer');
+    $('#lock-skip').hidden = live.state !== 'idle' || speaker() !== p;
+    $('#lock-dialog').showModal();
+  });
+}
+
+async function newChallenge(p) {
+  const response = await fetch(`lock/${encodeURIComponent(p.speakerId)}`, { method: 'POST' });
+  if (!response.ok) {
+    const detail = await errorText(response);
+    if (response.status === 409) throw new Error(`${detail} (enrôlez d'abord la voix)`);
+    if (response.status === 429) throw new Error('Trop de requêtes : attendez quelques secondes.');
+    throw new Error(`${response.status} · ${detail}`);
+  }
+  const data = await response.json();
+  log('verrou', '←', data);
+  lock.challenge = {
+    id: data.challenge_id,
+    sentences: data.sentences,
+    attemptsLeft: data.attempts_left,
+    expiresAt: Date.now() + data.expires_in * 1000,
+  };
+}
+
+async function startLockReading() {
+  const p = lock.participant;
+  lockMessage('');
+  lock.busy = true;
+  setLockButton('● Enregistrer', true);
+  try {
+    if (!lock.challenge || lock.challenge.expiresAt <= Date.now()) await newChallenge(p);
+    let downsampler = null;
+    // Même réglage qu'à l'enrôlement : sans traitement du navigateur, que le
+    // détecteur de voix de synthèse prendrait pour un deepfake.
+    lock.capture = await openMic((samples) => {
+      if (!downsampler) return;
+      downsampler.push(samples);
+      $('#lock-level').style.width = `${Math.min(100, rms(samples) * 400)}%`;
+    }, { raw: true });
+    downsampler = new Downsampler(lock.capture.sampleRate, ENROLL_SAMPLE_RATE);
+    lock.downsampler = downsampler;
+    // Fenêtre fermée pendant l'ouverture du micro : on le referme.
+    if (!$('#lock-dialog').open) {
+      await stopLockCapture();
+      return;
+    }
+  } catch (err) {
+    lock.capture = null;
+    lockMessage(`Verrou indisponible : ${err.message}`, 'error');
+    setLockButton('● Enregistrer');
+    return;
+  } finally {
+    lock.busy = false;
+  }
+  // Phrases affichées seulement maintenant, micro lancé. dir=auto : de droite
+  // à gauche pour l'arabe, l'hébreu, le persan, l'ourdou.
+  $('#lock-sentences').replaceChildren(...lock.challenge.sentences.map((text) => el('li', { dir: 'auto', text })));
+  lockAttempts();
+  lock.startedAt = performance.now();
+  setLockButton('■ Terminer');
+  lock.tick = setInterval(() => {
+    const seconds = (performance.now() - lock.startedAt) / 1000;
+    $('#lock-timer').textContent = formatClock(seconds);
+    if (seconds >= LOCK_MAX_SECONDS) finishLockReading();
+  }, 250);
+}
+
+async function stopLockCapture() {
+  clearInterval(lock.tick);
+  lock.tick = null;
+  const capture = lock.capture;
+  lock.capture = null;
+  await capture?.close();
+  $('#lock-level').style.width = '0';
+  const d = lock.downsampler;
+  lock.downsampler = null;
+  return d;
+}
+
+async function finishLockReading() {
+  if (!lock.capture) return;
+  const d = await stopLockCapture();
+  const seconds = d ? d.length / ENROLL_SAMPLE_RATE : 0;
+  if (seconds < LOCK_MIN_SECONDS) {
+    lockMessage(`Lecture trop courte (${seconds.toFixed(1)} s) : lisez toutes les phrases, puis « Terminer ».`, 'error');
+    setLockButton('● Recommencer');
+    return;
+  }
+  const p = lock.participant;
+  const c = lock.challenge;
+  lock.busy = true;
+  setLockButton('Vérification…', true);
+  lockMessage('Vérification de la lecture (texte, voix, voix de synthèse)…');
+  hideLockSentences('Lecture envoyée.');
+  try {
+    const response = await fetch(`lock/${encodeURIComponent(p.speakerId)}/${encodeURIComponent(c.id)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: encodeWav(d.chunks, d.length, ENROLL_SAMPLE_RATE),
+    });
+    if (response.status === 404) {
+      lock.challenge = null;
+      throw new Error('Défi expiré ou sans essai restant : un nouveau sera tiré au prochain enregistrement.');
+    }
+    if (response.status === 503) {
+      // L'essai est compté ; les phrases restent les mêmes.
+      c.attemptsLeft -= 1;
+      if (c.attemptsLeft <= 0) lock.challenge = null;
+      throw new Error('La lecture n\'a pas pu être vérifiée (serveur chargé) : réessayez dans quelques secondes. L\'essai est compté.');
+    }
+    if (!response.ok) throw new Error(`${response.status} · ${await errorText(response)}`);
+    const data = await response.json();
+    log('verrou', '←', data.unlocked ? { ...data, unlock_token: '…' } : data);
+    if (data.unlocked) {
+      unlockTokens.set(p.speakerId, { token: data.unlock_token, expiresAt: Date.now() + data.expires_in * 1000 });
+      lock.outcome = 'unlocked';
+      toast(`${p.name} : verrou passé, jeton valable jusqu'à ${clockTime(Date.now() + data.expires_in * 1000)}.`, 'ok');
+      $('#lock-dialog').close();
+      renderAll();
+      return;
+    }
+    const heard = data.reason === 'text_mismatch' && data.heard ? ` Compris : « ${data.heard} ».` : '';
+    const hint = `${LOCK_REASONS[data.reason] || data.reason}${heard}`;
+    if (data.attempts_left > 0 && data.sentences) {
+      // Nouvelles phrases : les précédentes ne sont plus acceptées.
+      c.sentences = data.sentences;
+      c.attemptsLeft = data.attempts_left;
+      lockMessage(`${hint} De nouvelles phrases s'afficheront au prochain enregistrement.`, 'error');
+    } else {
+      lock.challenge = null;
+      lockMessage(`${hint} Plus d'essai sur ce défi : un nouveau sera tiré au prochain enregistrement.`, 'error');
+    }
+  } catch (err) {
+    lockMessage(err.message, 'error');
+  } finally {
+    lock.busy = false;
+  }
+  hideLockSentences('Les phrases s\'afficheront au début de l\'enregistrement.');
+  lockAttempts();
+  setLockButton('● Réessayer');
+}
+
+$('#lock-record').addEventListener('click', () => {
+  if (lock.busy) return;
+  if (lock.capture) finishLockReading();
+  else startLockReading();
+});
+$('#lock-cancel').addEventListener('click', () => $('#lock-dialog').close());
+$('#lock-skip').addEventListener('click', () => {
+  lock.outcome = 'skip';
+  $('#lock-dialog').close();
+});
+$('#lock-dialog').addEventListener('close', () => {
+  if (lock.capture) stopLockCapture();
+  const resolve = lock.resolve;
+  lock.resolve = null;
+  resolve?.(lock.outcome);
+});
+
 // --- Câblage -------------------------------------------------------------------------------
 $('#mic').addEventListener('click', () => {
   if (live.state === 'idle') startLive();
   else stopLive();
+});
+
+$('#mute').addEventListener('click', () => setMuted(!live.muted));
+
+$('#personal-microphone').checked = room.personalMicrophone;
+$('#personal-microphone').addEventListener('change', (e) => {
+  room.personalMicrophone = e.target.checked;
+  saveRoom();
+  renderBanner();
+});
+
+$('#playback-markers').checked = room.playbackMarkers;
+$('#playback-markers').addEventListener('change', (e) => {
+  room.playbackMarkers = e.target.checked;
+  saveRoom();
 });
 
 $('#speaking-as').addEventListener('change', (e) => {
@@ -1192,9 +1605,26 @@ async function init() {
   } catch {
     $('#api-info').textContent = 'serveur local injoignable';
   }
+  await loadLanguages();
   await loadVocabularies();
   renderBanner();
   await Promise.all(room.participants.map(refreshEnrollment));
+}
+
+// Langues proposées par l'API (GET /api/speech-translation/voices) :
+// source_languages (parlées), target_languages (traduction), voice_languages
+// (traduction lue à voix haute ; les autres en texte seul).
+async function loadLanguages() {
+  try {
+    const response = await fetch('voices');
+    if (!response.ok) throw new Error(await errorText(response));
+    const data = await response.json();
+    if (Array.isArray(data.source_languages) && data.source_languages.length) SOURCE_LANGUAGES = data.source_languages;
+    if (Array.isArray(data.target_languages) && data.target_languages.length) TARGET_LANGUAGES = data.target_languages;
+    if (Array.isArray(data.voice_languages)) VOICED_TARGETS = new Set(data.voice_languages);
+  } catch (err) {
+    log('langues', '!', `listes par défaut : ${err.message}`);
+  }
 }
 
 // Une case par vocabulaire, avec son rang de priorité une fois coché.

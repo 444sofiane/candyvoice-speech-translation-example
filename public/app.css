@@ -188,6 +188,7 @@ select:disabled { opacity: .6; }
 .enroll-bar audio { height: 32px; flex: 1; min-width: 200px; }
 .meter { width: 120px; height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; border: 1px solid var(--border); }
 .meter div { height: 100%; width: 0; background: var(--speak); transition: width .08s; }
+.lock-sentences { font-size: 19px; line-height: 1.7; }
 .message { padding: 8px 10px; border-radius: 8px; background: var(--surface-2); margin: 10px 0 0; }
 .message.error { color: var(--danger); }
 .message.ok { color: var(--ok); }

@@ -2,9 +2,12 @@
 // clé API, comme le backend d'un intégrateur (voir le guide Kizwork, § 2 :
 // connexion « depuis vos serveurs »). Le navigateur ne parle qu'à lui :
 //   GET  /config                  -> GET  /api/speech-translation/config
+//   GET  /voices                  -> GET  /api/speech-translation/voices (listes de langues)
+//   GET  /corpus/:lang            -> GET  /api/speech-translation/corpus?language=:lang
 //   GET|POST|DELETE /voice/:id    -> /api/speech-translation/voice (X-Speaker-Id)
+//   POST /lock/:id                -> POST /api/speech-translation/biometric-lock (X-Speaker-Id)
+//   POST /lock/:id/:challengeId   -> POST /api/speech-translation/biometric-lock/:challengeId
 //   GET  /outputs/*               -> /outputs/* (piste traduite entière, lien à jeton)
-//   GET  /corpus/:lang            -> corpus d'enrôlement de la langue
 //   WS   /ws/translate            -> wss /ws/speech-translation, auth injectée
 'use strict';
 
@@ -37,8 +40,8 @@ const HOST = process.env.INTEGRATION_HOST || '127.0.0.1';
 const PORT = Number(process.env.INTEGRATION_PORT || 8090);
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const CORPUS_DIR = path.join(__dirname, 'corpus');
 const SPEAKER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const CHALLENGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 
 if (!API_KEY) {
@@ -114,6 +117,27 @@ async function proxyVoice(req, res, speakerId, query) {
   await relayResponse(res, upstream);
 }
 
+// Verrou biométrique : sans challengeId, tire le défi (phrases à lire) ;
+// avec, envoie la lecture enregistrée (corps audio brut) et rend le
+// unlock_token en cas de succès.
+async function proxyLock(req, res, speakerId, challengeId) {
+  if (!SPEAKER_ID_PATTERN.test(speakerId)) {
+    return sendJson(res, 400, { error: 'speaker id must be 1 to 64 letters, digits, "_" or "-"' });
+  }
+  if (challengeId !== undefined && !CHALLENGE_ID_PATTERN.test(challengeId)) {
+    return sendJson(res, 400, { error: 'invalid challenge id' });
+  }
+  const headers = { 'X-API-Key': API_KEY, 'X-Speaker-Id': speakerId };
+  let body;
+  if (challengeId !== undefined) {
+    headers['Content-Type'] = req.headers['content-type'] || 'audio/wav';
+    body = await readBody(req);
+  }
+  const suffix = challengeId === undefined ? '' : `/${challengeId}`;
+  const upstream = await fetch(`${API_URL}/api/speech-translation/biometric-lock${suffix}`, { method: 'POST', headers, body });
+  await relayResponse(res, upstream);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const { pathname } = url;
@@ -122,6 +146,22 @@ const server = http.createServer(async (req, res) => {
       const upstream = await fetch(`${API_URL}/api/speech-translation/config`);
       const config = upstream.ok ? await upstream.json() : null;
       return sendJson(res, 200, { api_url: API_URL, api_config: config });
+    }
+
+    if (req.method === 'GET' && pathname === '/voices') {
+      return await relayResponse(res, await fetch(`${API_URL}/api/speech-translation/voices`));
+    }
+
+    // Corpus d'enrôlement servi par l'API : ce sont les phrases que le verrou
+    // biométrique tire ensuite, une copie locale finirait par diverger.
+    const corpus = pathname.match(/^\/corpus\/([a-z]{2,3})$/);
+    if (req.method === 'GET' && corpus) {
+      return await relayResponse(res, await fetch(`${API_URL}/api/speech-translation/corpus?language=${corpus[1]}`));
+    }
+
+    const lock = pathname.match(/^\/lock\/([^/]+)(?:\/([^/]+))?$/);
+    if (req.method === 'POST' && lock) {
+      return await proxyLock(req, res, decodeURIComponent(lock[1]), lock[2] === undefined ? undefined : decodeURIComponent(lock[2]));
     }
 
     if (req.method === 'GET' && pathname === '/vocabularies') {
@@ -138,9 +178,6 @@ const server = http.createServer(async (req, res) => {
       const upstream = await fetch(`${API_URL}${pathname}${url.search}`, { headers: { 'X-API-Key': API_KEY } });
       return await relayResponse(res, upstream);
     }
-
-    const corpus = pathname.match(/^\/corpus\/([a-z]{2})$/);
-    if (req.method === 'GET' && corpus) return sendFile(res, path.join(CORPUS_DIR, `${corpus[1]}.txt`));
 
     if (req.method === 'GET') {
       const file = path.normalize(path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname));

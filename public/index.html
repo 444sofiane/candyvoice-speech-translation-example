@@ -60,10 +60,11 @@
       <span>Je parle en tant que</span>
       <select id="speaking-as"></select>
     </label>
-    <button id="mic" class="btn mic" aria-pressed="false" title="Activer / couper le micro">
+    <button id="mic" class="btn mic" aria-pressed="false" title="Ouvrir / fermer les sessions (start / stop)">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"/></svg>
-      <span id="mic-label">Micro coupé</span>
+      <span id="mic-label">Hors session</span>
     </button>
+    <button id="mute" class="btn" aria-pressed="false" disabled title="Couper le micro sans fermer les sessions (message mute)">🔇 Couper le micro</button>
     <label class="ctl">
       <span>J'écoute en tant que</span>
       <select id="listening-as"></select>
@@ -76,6 +77,11 @@
       <span>Sigles</span>
       <span class="row-inline"><input type="checkbox" id="vocabulary-definitions"> définitions</span>
     </label>
+    <div class="ctl">
+      <span>Micro</span>
+      <label class="row-inline" title="Une seule personne parle dans ce micro (casque, PC portable) : les voix des autres, réentendues par les haut-parleurs, ne sont pas transcrites. Jamais pour un micro de salle partagé."><input type="checkbox" id="personal-microphone"> personnel</label>
+      <label class="row-inline" title="Signale à l'API les traductions jouées par l'app (playback start / end) : le micro ne les retranscrit pas. Ce que vous dites pendant une lecture est perdu."><input type="checkbox" id="playback-markers"> marqueurs playback</label>
+    </div>
     <label class="ctl volume">
       <span>Volume</span>
       <input id="volume" type="range" min="0" max="1" step="0.05" value="1">
@@ -120,6 +126,25 @@
       <menu>
         <button id="enroll-cancel" class="btn ghost">Fermer</button>
         <button id="enroll-upload" class="btn primary" disabled>Envoyer l'enrôlement</button>
+      </menu>
+    </div>
+  </dialog>
+
+  <dialog id="lock-dialog" class="dialog wide">
+    <div class="enroll">
+      <h2>Verrou biométrique · <span id="lock-name"></span></h2>
+      <p class="muted">Pour que la traduction soit lue avec sa voix, <span id="lock-who"></span> lit à voix haute quelques phrases de son enrôlement, en <strong id="lock-language"></strong>. Elles s'affichent au début de l'enregistrement ; lisez-les toutes, dans l'ordre, puis cliquez sur « Terminer ». Utilisez le micro de la réunion, dans un endroit calme.</p>
+      <ol id="lock-sentences" class="corpus lock-sentences"></ol>
+      <div class="enroll-bar">
+        <button id="lock-record" class="btn primary">● Enregistrer</button>
+        <span id="lock-timer" class="mono">0:00</span>
+        <div class="meter"><div id="lock-level"></div></div>
+        <span id="lock-attempts" class="muted"></span>
+      </div>
+      <p id="lock-message" class="message" hidden></p>
+      <menu>
+        <button id="lock-cancel" class="btn ghost">Annuler</button>
+        <button id="lock-skip" class="btn ghost" title="Session sans unlock_token : toute la traduction en voix de synthèse">Continuer en voix de synthèse</button>
       </menu>
     </div>
   </dialog>
